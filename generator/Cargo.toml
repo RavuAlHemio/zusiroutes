@@ -4,5 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+clap = { version = "4.6", features = ["derive"] }
 ordered-float = "5.5"
+oxml = "0.0.13"
 proj = "0.32"
