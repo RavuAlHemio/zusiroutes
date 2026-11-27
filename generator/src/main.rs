@@ -2,18 +2,111 @@ mod path_walk;
 mod utm;
 
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use clap::Parser;
 use ordered_float::NotNan;
 use oxml::{Document, NodeId};
 
-use crate::utm::UtmProjector;
+use crate::utm::{GeoLocation23, UtmProjector};
 
 
 #[derive(Parser)]
 struct Opts {
-    pub zusi_routes_dir: PathBuf,
+    pub zusi_routes_dirs: Vec<PathBuf>,
+}
+
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct LineSegment {
+    lower_point_index: usize,
+    higher_point_index: usize,
+}
+impl LineSegment {
+    pub fn new(one_point_index: usize, other_point_index: usize) -> Self {
+        assert_ne!(one_point_index, other_point_index);
+        if other_point_index < one_point_index {
+            return Self::new(other_point_index, one_point_index);
+        }
+        Self {
+            lower_point_index: one_point_index,
+            higher_point_index: other_point_index,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct Line {
+    point_indexes: Vec<usize>,
+    first_index: usize,
+    last_index: usize,
+}
+impl Line {
+    pub fn first_index(&self) -> usize { self.first_index }
+    pub fn last_index(&self) -> usize { self.last_index }
+
+    pub fn merge_with(&mut self, other_line: &Line) -> bool {
+        let first_first = self.first_index() == other_line.first_index();
+        let first_last = self.first_index() == other_line.last_index();
+        let last_first = self.last_index() == other_line.first_index();
+        let last_last = self.last_index() == other_line.last_index();
+        if !first_first && !first_last && !last_first && !last_last {
+            return false;
+        }
+        let mut new_point_indexes = Vec::with_capacity(self.point_indexes.len() + other_line.point_indexes.len() - 1);
+        if first_first {
+            // A B C ++ A D E => E D A B C
+            for index in other_line.point_indexes.iter().rev().copied() {
+                new_point_indexes.push(index);
+            }
+
+            // skip one to make sure we don't copy A twice
+            for index in self.point_indexes.iter().skip(1).copied() {
+                new_point_indexes.push(index);
+            }
+        } else if first_last {
+            // A B C ++ E D A => E D A B C
+            for index in other_line.point_indexes.iter().copied() {
+                new_point_indexes.push(index);
+            }
+            for index in self.point_indexes.iter().skip(1).copied() {
+                new_point_indexes.push(index);
+            }
+        } else if last_first {
+            // A B C ++ C D E => A B C D E
+            for index in self.point_indexes.iter().copied() {
+                new_point_indexes.push(index);
+            }
+            for index in other_line.point_indexes.iter().skip(1).copied() {
+                new_point_indexes.push(index);
+            }
+        } else {
+            assert!(last_last);
+            // A B C ++ E D C => A B C D E
+            for index in self.point_indexes.iter().copied() {
+                new_point_indexes.push(index);
+            }
+            for index in other_line.point_indexes.iter().rev().skip(1).copied() {
+                new_point_indexes.push(index);
+            }
+        }
+        self.point_indexes.clear();
+        self.point_indexes.append(&mut new_point_indexes);
+        self.first_index = self.point_indexes[0];
+        self.last_index = *self.point_indexes.last().unwrap();
+        true
+    }
+}
+impl From<LineSegment> for Line {
+    fn from(value: LineSegment) -> Self {
+        Self {
+            point_indexes: vec![value.lower_point_index, value.higher_point_index],
+            first_index: value.lower_point_index,
+            last_index: value.higher_point_index,
+        }
+    }
 }
 
 
@@ -80,7 +173,12 @@ impl<T, E> ResultExt<T, E> for Result<T, E> {
 }
 
 
-fn process_route(route_file: &Path, projector: &mut UtmProjector) {
+fn process_route(
+    route_file: &Path,
+    projector: &mut UtmProjector,
+    point_to_index: &mut HashMap<GeoLocation23, usize>,
+    line_segments: &mut BTreeSet<LineSegment>,
+) {
     let route_xml_string = match std::fs::read_to_string(&route_file) {
         Ok(rxs) => rxs,
         Err(e) => {
@@ -187,9 +285,60 @@ fn process_route(route_file: &Path, projector: &mut UtmProjector) {
         let blue_location2 = projector.utm_to_lat_lon(*blue_easting, *blue_northing, utm_zone, false);
         let blue_location23 = blue_location2.with_altitude_opt(blue_z);
 
-        println!("{:?}", green_location23);
-        println!("{:?}", blue_location23);
+        let green_new_index = point_to_index.len();
+        let green_index = *point_to_index
+            .entry(green_location23)
+            .or_insert(green_new_index);
+
+        let blue_new_index = point_to_index.len();
+        let blue_index = *point_to_index
+            .entry(blue_location23)
+            .or_insert(blue_new_index);
+
+        line_segments.insert(LineSegment::new(green_index, blue_index));
     }
+}
+
+
+fn merge_tail(lines: &mut Vec<Line>) -> bool {
+    let mut something_merged = false;
+    while let Some(other_line) = lines.pop() {
+        let mut one_line = match lines.pop() {
+            Some(ol) => ol,
+            None => {
+                // only one line is left
+                lines.push(other_line);
+                break;
+            },
+        };
+
+        if one_line.merge_with(&other_line) {
+            // one_line now contains other_line; keep going
+            something_merged = true;
+            lines.push(one_line);
+        } else {
+            // nope
+            break;
+        }
+    }
+    something_merged
+}
+
+
+fn merge_once_any_distance(lines: &mut Vec<Line>) -> bool {
+    for i in 0..lines.len() {
+        let line_i = unsafe { &mut *(&raw mut lines[i]) };
+        for j in i+1..lines.len() {
+            // SAFETY: j is always strictly greater than i, so line_i and line_j never overlap
+            let line_j = unsafe { &*(&raw const lines[j]) };
+            if line_i.merge_with(line_j) {
+                // line_i now also contains line_j, which obviates the need for j
+                lines.swap_remove(j);
+                return true;
+            }
+        }
+    }
+    false
 }
 
 
@@ -197,13 +346,55 @@ fn main() {
     let opts = Opts::parse();
 
     let mut projector = UtmProjector::new();
+    let mut point_to_index: HashMap<GeoLocation23, usize> = HashMap::new();
+    let mut line_segments = BTreeSet::new();
 
-    let route_files: Vec<PathBuf> = crate::path_walk::PathWalker::new(&opts.zusi_routes_dir)
-        .flat_map(|pws| pws.unwrap().files)
-        .map(|de| de.path())
-        .filter(|p| p.extension().map(|ext| ext == "st3").unwrap_or(false))
+    let start_time = Instant::now();
+
+    // collect line segments
+    for route_dir in &opts.zusi_routes_dirs {
+        let route_files: Vec<PathBuf> = crate::path_walk::PathWalker::new(route_dir)
+            .flat_map(|pws| pws.unwrap().files)
+            .map(|de| de.path())
+            .filter(|p| p.extension().map(|ext| ext == "st3").unwrap_or(false))
+            .collect();
+        for route_file in route_files {
+            println!("{}", route_file.display());
+            process_route(&route_file, &mut projector, &mut point_to_index, &mut line_segments);
+        }
+    }
+
+    let mut lines: Vec<Line> = line_segments
+        .into_iter()
+        .map(|ls| ls.into())
         .collect();
-    for route_file in route_files {
-        process_route(&route_file, &mut projector);
+
+    // merge
+    println!("[{}] {} lines", (Instant::now() - start_time).as_secs_f64(), lines.len());
+    let mut last_output_count = lines.len();
+    loop {
+        // merge neighbors as long as that does anything
+        while merge_tail(&mut lines) {
+            if last_output_count - lines.len() >= 1024 {
+                println!("[{}] {} lines", (Instant::now() - start_time).as_secs_f64(), lines.len());
+                last_output_count = lines.len();
+            }
+        }
+
+        // perform a single longer-distance merge
+        if !merge_once_any_distance(&mut lines) {
+            // nope, nothing left to merge
+            break;
+        }
+        if last_output_count - lines.len() >= 1024 {
+            println!("[{}] {} lines", (Instant::now() - start_time).as_secs_f64(), lines.len());
+            last_output_count = lines.len();
+        }
+    }
+    println!("[{}] c'est fini", (Instant::now() - start_time).as_secs_f64());
+
+    // output?
+    for line in lines {
+        println!("{:#?}", line);
     }
 }
