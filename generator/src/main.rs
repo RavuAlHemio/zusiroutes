@@ -5,6 +5,7 @@ mod utm;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
+use ordered_float::NotNan;
 use oxml::{Document, NodeId};
 
 use crate::utm::UtmProjector;
@@ -115,12 +116,18 @@ fn process_route(route_file: &Path, projector: &mut UtmProjector) {
         .expect_do(|| format!("{}: /Zusi/Strecke/UTM/@UTM_WE attribute not found", route_file.display()))
         .parse()
         .expect_do(|_| format!("{}: /Zusi/Strecke/UTM/@UTM_WE attribute not parseable as u64", route_file.display()));
-    let easting_m = (easting_km * 1000) as f64;
+    let easting_m = match NotNan::new((easting_km * 1000) as f64) {
+        Ok(em) => em,
+        Err(_) => panic!("{}: /Zusi/Strecke/UTM/@UTM_WE in meters is NaN", route_file.display()),
+    };
     let northing_km: u64 = route_xml.attribute(utm, "UTM_NS")
         .expect_do(|| format!("{}: /Zusi/Strecke/UTM/@UTM_NS attribute not found", route_file.display()))
         .parse()
         .expect_do(|_| format!("{}: /Zusi/Strecke/UTM/@UTM_NS attribute not parseable as u64", route_file.display()));
-    let northing_m = (northing_km * 1000) as f64;
+    let northing_m = match NotNan::new((northing_km * 1000) as f64) {
+        Ok(nm) => nm,
+        Err(_) => panic!("{}: /Zusi/Strecke/UTM/@UTM_NS in meters is NaN", route_file.display()),
+    };
     let utm_zone: u8 = route_xml.attribute(utm, "UTM_Zone")
         .expect_do(|| format!("{}: /Zusi/Strecke/UTM/@UTM_Zone attribute not found", route_file.display()))
         .parse()
@@ -139,36 +146,49 @@ fn process_route(route_file: &Path, projector: &mut UtmProjector) {
         let mut gxyz_bxyz = Vec::with_capacity(6);
         for (letter, elem_id) in [("g", green_elem), ("b", blue_elem)] {
             for attrib_name in ["X", "Y", "Z"] {
-                let Some(value_str) = route_xml
-                    .attribute(elem_id, attrib_name)
-                    else { panic!("{}: /Zusi/Strecke/StrElement/{} is missing an @{}", route_file.display(), letter, attrib_name) };
-                let value: f64 = match value_str.parse() {
-                    Ok(v) => v,
-                    Err(_) => panic!(
-                        "{}: /Zusi/Strecke/StrElement/{}/@{} ({:?}) is not parseable as f64",
-                        route_file.display(), letter, attrib_name, value_str,
-                    ),
+                let value_str_opt = route_xml
+                    .attribute(elem_id, attrib_name);
+                let value_not_nan = match value_str_opt {
+                    Some(value_str) => {
+                        let value: f64 = match value_str.parse() {
+                            Ok(v) => v,
+                            Err(_) => panic!(
+                                "{}: /Zusi/Strecke/StrElement/{}/@{} ({:?}) is not parseable as f64",
+                                route_file.display(), letter, attrib_name, value_str,
+                            ),
+                        };
+                        match NotNan::new(value) {
+                            Ok(vnn) => Some(vnn),
+                            Err(_) => panic!(
+                                "{}: /Zusi/Strecke/StrElement/{}/@{} ({}) is NaN",
+                                route_file.display(), letter, attrib_name, value,
+                            ),
+                        }
+                    },
+                    None => None,
                 };
-                gxyz_bxyz.push(value);
+                gxyz_bxyz.push(value_not_nan);
             }
         }
-        let green_x = gxyz_bxyz[0];
-        let green_y = gxyz_bxyz[1];
+        let green_x = gxyz_bxyz[0].unwrap_or(NotNan::default());
+        let green_y = gxyz_bxyz[1].unwrap_or(NotNan::default());
         let green_z = gxyz_bxyz[2];
-        let blue_x = gxyz_bxyz[3];
-        let blue_y = gxyz_bxyz[4];
+        let blue_x = gxyz_bxyz[3].unwrap_or(NotNan::default());
+        let blue_y = gxyz_bxyz[4].unwrap_or(NotNan::default());
         let blue_z = gxyz_bxyz[5];
 
         let green_easting = easting_m + green_x;
         let green_northing = northing_m + green_y;
-        let green_location = projector.utm_to_lat_lon(green_easting, green_northing, utm_zone, false);
+        let green_location2 = projector.utm_to_lat_lon(*green_easting, *green_northing, utm_zone, false);
+        let green_location23 = green_location2.with_altitude_opt(green_z);
 
         let blue_easting = easting_m + blue_x;
         let blue_northing = northing_m + blue_y;
-        let blue_location = projector.utm_to_lat_lon(blue_easting, blue_northing, utm_zone, false);
+        let blue_location2 = projector.utm_to_lat_lon(*blue_easting, *blue_northing, utm_zone, false);
+        let blue_location23 = blue_location2.with_altitude_opt(blue_z);
 
-        println!("{:?}", green_location);
-        println!("{:?}", blue_location);
+        println!("{:?}", green_location23);
+        println!("{:?}", blue_location23);
     }
 }
 
