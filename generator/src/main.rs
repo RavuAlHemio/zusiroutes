@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use bitflags::bitflags;
 use clap::Parser;
 use geojson::{GeoJson, Geometry, Position};
 use ordered_float::NotNan;
@@ -20,6 +21,18 @@ struct Opts {
     pub output_geojson: PathBuf,
 
     pub zusi_routes_dirs: Vec<PathBuf>,
+}
+
+
+bitflags! {
+    struct TrackSegmentFlags: u64 {
+        const TUNNEL = (1 << 0);
+        const NOT_A_TRACK = (1 << 1);
+        const TRACK_SWITCH_KIT = (1 << 2);
+        const NO_SHOULDER_RIGHT = (1 << 3);
+        const NO_SHOULDER_LEFT = (1 << 4);
+        const ETCS_TRUSTED_AREA = (1 << 5);
+    }
 }
 
 
@@ -238,6 +251,16 @@ fn process_route(
     let route_elems = route_xml
         .child_elements_named(route, "StrElement");
     for route_elem in route_elems {
+        let flags_str = route_xml
+            .attribute(route_elem, "Fkt")
+            .unwrap_or("0");
+        let flags_u64: u64 = flags_str.parse().unwrap();
+        let flags = TrackSegmentFlags::from_bits_retain(flags_u64);
+        if flags.contains(TrackSegmentFlags::NOT_A_TRACK) {
+            // aaaand skip
+            continue;
+        }
+
         let green_elem = route_xml
             .first_child_element_named(route_elem, "g")
             .expect_do(|| format!("{}: /Zusi/Strecke/StrElement is missing a ./g", route_file.display()));
