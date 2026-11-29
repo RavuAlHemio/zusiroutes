@@ -300,45 +300,55 @@ fn process_route(
 }
 
 
-fn merge_tail(lines: &mut Vec<Line>) -> bool {
-    let mut something_merged = false;
-    while let Some(other_line) = lines.pop() {
-        let mut one_line = match lines.pop() {
-            Some(ol) => ol,
-            None => {
-                // only one line is left
-                lines.push(other_line);
-                break;
-            },
-        };
+fn merge_sequential(lines: &mut Vec<Line>) -> bool {
+    let new_lines = Vec::with_capacity(lines.len());
+    let old_lines = std::mem::replace(lines, new_lines);
+    let mut lines_iter = old_lines.into_iter();
+    let Some(mut current_line) = lines_iter.next() else {
+        // empty list
+        return false;
+    };
 
-        if one_line.merge_with(&other_line) {
-            // one_line now contains other_line; keep going
-            something_merged = true;
-            lines.push(one_line);
+    let mut merged_something = false;
+    while let Some(next_line) = lines_iter.next() {
+        // can merge?
+        if current_line.merge_with(&next_line) {
+            // yes
+            // next_line has now become part of current_line
+            // we can drop next_line and continue with the next entry
+            merged_something = true;
         } else {
-            // nope
-            break;
+            // no
+            // stow away current_line and let next_line become current_line
+            lines.push(current_line);
+            current_line = next_line;
         }
     }
-    something_merged
+
+    // stow away final current_line
+    lines.push(current_line);
+
+    merged_something
 }
 
-
-fn merge_once_any_distance(lines: &mut Vec<Line>) -> bool {
+fn merge_once_any_distance(lines: &mut Vec<Option<Line>>) -> usize {
+    let mut merge_count = 0;
     for i in 0..lines.len() {
-        let line_i = unsafe { &mut *(&raw mut lines[i]) };
+        let line_i_opt = unsafe { &mut *(&raw mut lines[i]) };
+        let Some(line_i) = line_i_opt else { continue };
         for j in i+1..lines.len() {
             // SAFETY: j is always strictly greater than i, so line_i and line_j never overlap
-            let line_j = unsafe { &*(&raw const lines[j]) };
+            let line_j_opt = unsafe { &mut *(&raw mut lines[j]) };
+            let Some(line_j) = line_j_opt else { continue };
+
             if line_i.merge_with(line_j) {
                 // line_i now also contains line_j, which obviates the need for j
-                lines.swap_remove(j);
-                return true;
+                *line_j_opt = None;
+                merge_count += 1;
             }
         }
     }
-    false
+    merge_count
 }
 
 
@@ -372,25 +382,32 @@ fn main() {
     // merge
     println!("[{}] {} lines", (Instant::now() - start_time).as_secs_f64(), lines.len());
     let mut last_output_count = lines.len();
-    loop {
-        // merge neighbors as long as that does anything
-        while merge_tail(&mut lines) {
-            if last_output_count - lines.len() >= 1024 {
-                println!("[{}] {} lines", (Instant::now() - start_time).as_secs_f64(), lines.len());
-                last_output_count = lines.len();
-            }
-        }
-
-        // perform a single longer-distance merge
-        if !merge_once_any_distance(&mut lines) {
-            // nope, nothing left to merge
-            break;
-        }
+    // merge neighbors as long as that does anything
+    while merge_sequential(&mut lines) {
         if last_output_count - lines.len() >= 1024 {
             println!("[{}] {} lines", (Instant::now() - start_time).as_secs_f64(), lines.len());
             last_output_count = lines.len();
         }
     }
+
+    // now the longer-distance merges
+    let mut lines_with_holes: Vec<Option<Line>> = lines
+        .into_iter()
+        .map(|l| Some(l))
+        .collect();
+
+    while merge_once_any_distance(&mut lines_with_holes) > 0 {
+        let line_count = lines_with_holes.iter()
+            .filter(|lwh| lwh.is_some())
+            .count();
+        println!("[{}] {} lines", (Instant::now() - start_time).as_secs_f64(), line_count);
+    }
+
+    lines = lines_with_holes
+        .into_iter()
+        .filter_map(|l_opt| l_opt)
+        .collect();
+
     println!("[{}] c'est fini", (Instant::now() - start_time).as_secs_f64());
 
     // output?
