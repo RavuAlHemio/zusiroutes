@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use clap::Parser;
+use geojson::{GeoJson, Geometry, Position};
 use ordered_float::NotNan;
 use oxml::{Document, NodeId};
 
@@ -15,6 +16,9 @@ use crate::utm::{GeoLocation23, UtmProjector};
 
 #[derive(Parser)]
 struct Opts {
+    #[arg(short, long)]
+    pub output_geojson: PathBuf,
+
     pub zusi_routes_dirs: Vec<PathBuf>,
 }
 
@@ -410,8 +414,25 @@ fn main() {
 
     println!("[{}] c'est fini", (Instant::now() - start_time).as_secs_f64());
 
-    // output?
-    for line in lines {
-        println!("{:#?}", line);
+    // collect as GeoJSON
+    let index_to_point: HashMap<usize, GeoLocation23> = point_to_index.iter()
+        .map(|(pt, idx)| (*idx, *pt))
+        .collect();
+    let mut line_strings: Vec<Vec<Position>> = Vec::with_capacity(lines.len());
+    for line in &lines {
+        let mut line_string: Vec<Position> = Vec::with_capacity(line.point_indexes.len());
+        for point_index in &line.point_indexes {
+            let point = index_to_point.get(point_index).unwrap();
+            let position: Position = (point.longitude_degrees.into_inner(), point.latitude_degrees.into_inner())
+                .into();
+            line_string.push(position);
+        }
+        line_strings.push(line_string);
     }
+    let mls = Geometry::new_multi_line_string(line_strings);
+    let gj = GeoJson::Geometry(mls);
+    let gj_string = serde_json::to_string(&gj)
+        .expect("failed to serialize GeoJSON structure to JSON?!");
+    std::fs::write(&opts.output_geojson, gj_string.as_bytes())
+        .expect("failed to write out GeoJSON structure");
 }
