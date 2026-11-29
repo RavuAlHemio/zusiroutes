@@ -1,0 +1,12 @@
+{
+  "name": "zusiroutes-viewer",
+  "source": "src/index.ts",
+  "scripts": {
+    "build": "parcel build"
+  },
+  "devDependencies": {
+    "leaflet": "^2.0.0-beta.5",
+    "parcel": "^2.16.4"
+  },
+  "packageManager": "yarn@4.19.0"
+}
