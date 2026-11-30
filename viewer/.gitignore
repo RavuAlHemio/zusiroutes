@@ -20,4 +20,4 @@ node_modules
 .parcel-cache/
 
 # generated data
-dist/zusiroutes.json
+dist/zusiroutes.geojson
