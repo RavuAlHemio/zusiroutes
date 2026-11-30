@@ -9,7 +9,7 @@ new TileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
 }).addTo(map);
 
 async function loadZusiRoutes() {
-    let routesResponse = await fetch("zusiroutes.json");
+    let routesResponse = await fetch("zusiroutes.geojson");
     let routes = await routesResponse.json();
     new GeoJSON(
         routes,
